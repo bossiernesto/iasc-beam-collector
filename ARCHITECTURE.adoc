@@ -1,0 +1,214 @@
+= BEAM Probe Collector: Architecture and Operations Guide
+:toc:
+:toclevels: 3
+
+== Purpose
+
+`iasc_beam_probe_collector` is an OTP application that receives normalized
+events from `iasc_beam_probe`. It accepts events sent as
+`{:beam_probe_event, event_map}`, buffers them in memory, and can optionally
+invoke an application callback for persistence or further ingestion.
+
+The collector process is registered locally as `:beam_probe_collector`, which
+is the default registered name expected by the probe's `EventForwarder`.
+
+== Architecture
+
+The application supervisor starts two workers using the `:one_for_one`
+strategy:
+
+* `BeamProbeEventBuffer` owns the in-memory FIFO queue and invokes the optional
+  event callback.
+* `BeamProbeCollector` receives probe event messages and submits valid event
+  maps to the buffer.
+
+The buffer starts before the collector so it is available when event handling
+begins.
+
+[source,text]
+----
+iasc_beam_probe_collector application
+└── IascBeamProbeCollector.Supervisor (:one_for_one)
+    ├── BeamProbeEventBuffer
+    └── BeamProbeCollector (registered as :beam_probe_collector)
+----
+
+== Event flow
+
+[source,text]
+----
+ProcessTracer ─┐
+NodeTracer ────┼─> EventForwarder ── Erlang distribution ──┐
+NodeMetrics ───┘                                           │
+                                                          v
+                                            BeamProbeCollector
+                                                          │
+                                                          v
+                                             BeamProbeEventBuffer
+                                               ├── in-memory FIFO
+                                               └── optional callback
+----
+
+`iasc_beam_probe` sends process lifecycle events, `:nodeup` and `:nodedown`
+notifications, and `:node_metrics` snapshots through the same message shape.
+The collector preserves each event map as received and does not normalize or
+filter event types.
+
+== `BeamProbeCollector`: message handling
+
+The collector accepts a message when its payload is a map containing an
+`:event` key. It submits that map to `BeamProbeEventBuffer.ingest/1`. Other
+messages are ignored; probe messages with an invalid payload are logged and
+ignored.
+
+Ingestion is asynchronous: `BeamProbeEventBuffer.ingest/1` returns `:ok` after
+queuing a GenServer cast, not after the buffer or callback has processed the
+event. Events are handled in mailbox order by the buffer.
+
+== `BeamProbeEventBuffer`: buffering and callback
+
+The buffer keeps event maps in arrival order. Retrieve buffered events with
+`BeamProbeEventBuffer.events/0`, or remove all current events with
+`BeamProbeEventBuffer.clear/0`. These operations affect only the in-memory
+queue; this is not durable storage.
+
+An optional callback can write events to a database, message broker, or another
+ingestion service. Configure it as a `{module, function}` pair. The function
+receives one event map and should return `:ok` when successful. A returned
+`{:error, reason}` or any other return value is logged; the event is still
+added to the in-memory queue. Exceptions or exits from the callback are not
+silently caught and can terminate the buffer process, which its supervisor
+restarts.
+
+The callback runs synchronously inside the buffer GenServer. Keep it fast and
+avoid long blocking work; for slower persistence, the callback should enqueue
+work in a separate process or service. The in-memory queue has no size limit
+and can grow until memory is exhausted if events are not cleared.
+
+== Configuration and startup
+
+Configure the observed probe application's `config/config.exs` with the exact
+distributed node name used to start the collector:
+
+[source,elixir]
+----
+config :iasc_beam_probe, EventForwarder,
+  observer_node: :"collector@127.0.0.1",
+  observer_name: :beam_probe_collector
+----
+
+Optionally configure a callback in the collector application's
+`config/config.exs`:
+
+[source,elixir]
+----
+config :iasc_beam_probe_collector, :event_callback,
+  {MyApp.EventPersistence, :persist}
+----
+
+The callback module must be available to the collector application. Its
+`persist/1` function should accept an event map and return `:ok` or
+`{:error, reason}`.
+
+Start the collector with the node name configured in the probe:
+
+[source,shell]
+----
+elixir --name collector@127.0.0.1 --cookie "$BEAM_COOKIE" -S mix run --no-halt
+----
+
+The collector and probe must use compatible Erlang distribution settings and
+cookies. Supply the cookie securely at runtime; do not commit it to source
+control.
+
+== Reusing the collector in another Mix project
+
+Add the collector repository as a dependency in the application that will run
+the collector. In that project's `mix.exs`, add:
+
+[source,elixir]
+----
+defp deps do
+  [
+    {:iasc_beam_probe_collector,
+     git: "git@github.com:bossiernesto/iasc-beam-collector.git"}
+  ]
+end
+----
+
+The build environment must have SSH access to the repository. Fetch and compile
+the dependency:
+
+[source,shell]
+----
+mix deps.get
+mix compile
+----
+
+The collector is an OTP application and starts with its dependency
+applications; no manual child entry is needed in the consuming application's
+supervisor. It registers `:beam_probe_collector` locally, so run only one
+collector instance per BEAM node.
+
+Configure the collector's optional callback in the consuming project's
+`config/config.exs` if events should also be persisted:
+
+[source,elixir]
+----
+config :iasc_beam_probe_collector, :event_callback,
+  {MyApp.EventPersistence, :persist}
+----
+
+`MyApp.EventPersistence.persist/1` must be available in the consuming
+application and accept one event map. Then configure each observed probe to
+connect to the collector node, using its exact distributed node name:
+
+[source,elixir]
+----
+config :iasc_beam_probe, EventForwarder,
+  observer_node: :"collector@127.0.0.1",
+  observer_name: :beam_probe_collector
+----
+
+Start the consuming application on that named node with a cookie shared by the
+probe nodes. For example:
+
+[source,shell]
+----
+elixir --name collector@127.0.0.1 --cookie "$BEAM_COOKIE" -S mix run --no-halt
+----
+
+See the probe's integration guide for configuring and starting
+`iasc_beam_probe` on the observed applications.
+
+== Delivery and operational considerations
+
+The collector does not send acknowledgements to the probe. The probe's
+forwarder uses best-effort message delivery and its own bounded outage queue;
+successful `send/2` does not confirm that an event has been persisted.
+
+The collector's in-memory buffer:
+
+* is volatile and is lost when the collector or VM restarts;
+* is unbounded, so consumers should clear events or configure a persistence
+  callback that manages an external durable store;
+* retains events even when the callback returns an error, allowing inspection
+  in the current VM but not guaranteeing durable delivery;
+* runs its callback serially, so callback latency limits event processing
+  throughput.
+
+For production persistence guarantees, use an external durable queue or storage
+system and implement retry and back-pressure behavior appropriate to that
+system.
+
+== Tests and coverage
+
+Run the test suite with coverage using:
+
+[source,shell]
+----
+mix test --cover
+----
+
+GitHub Actions runs the tests on pushes and pull requests, adds the coverage
+table to the workflow summary, and uploads the HTML coverage report.
